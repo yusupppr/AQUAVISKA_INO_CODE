@@ -1,0 +1,902 @@
+#define TINY_GSM_MODEM_SIM800
+#define TINY_GSM_RX_BUFFER 1024
+
+#include <Wire.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <LiquidCrystal_I2C.h>
+#include <RTClib.h>
+#include <TinyGPS++.h>
+#include <TinyGsmClient.h>
+#include <PubSubClient.h>
+#include <SPI.h>
+#include <SD.h>
+#include <ArduinoJson.h>
+
+// Firmware untuk perangkat INDUSTRI: Menggunakan Sensor DO dan Sensor GPS (Dengan Debug GPS).
+
+// ==========================================
+// PIN DEFINITIONS & GPS BAUD
+// ==========================================
+#define ONE_WIRE_BUS 4
+#define PH_PIN 34
+#define TURB_PIN 35
+#define TDS_PIN 36
+#define DO_PIN 39       // Pin ADC1 khusus untuk sensor Dissolved Oxygen (DO)
+#define RELAY_PIN 27
+#define SD_CS_PIN 5
+
+// Serial Port Mapping ESP32
+#define GPS_RX 17       // Sambungkan ke pin TX modul GPS
+#define GPS_TX 16       // Sambungkan ke pin RX modul GPS
+#define GPS_BAUD 9600   // Ubah ke 38400 jika menggunakan modul NEO-M8N/M10 yang memakai baud 38400
+
+#define SIM_RX 26
+#define SIM_TX 25
+
+// ==========================================
+// OBJECT INSTANCES
+// ==========================================
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature ds18b20(&oneWire);
+LiquidCrystal_I2C lcd(0x27, 20, 4);
+RTC_DS1307 rtc;
+TinyGPSPlus gps;
+
+HardwareSerial SerialGPS(1);
+HardwareSerial SerialSIM(2);
+
+TinyGsm modem(SerialSIM);
+TinyGsmClient gsmClient(modem);
+PubSubClient mqtt(gsmClient);
+
+unsigned long lastGprsReconnectAttempt = 0;
+unsigned long lastMqttReconnectAttempt = 0;
+unsigned long lastTimeSyncAttempt = 0;
+unsigned long lastGpsDebugPrint = 0;
+
+// ==========================================
+// NETWORK & MQTT CONFIG
+// ==========================================
+const char apn[] = "internet";
+const char* mqtt_server = "139.190.99.31";
+const int mqtt_port = 1883;
+
+const char* mqtt_user = "aquaviska";
+const char* mqtt_password = "Aquaviska26";
+
+// DEVICE_CODE harus sama persis dengan kode perangkat yang didaftarkan di web.
+#define DEVICE_CODE "AQU-002"
+
+const char mqtt_topic[] = "aquaviska/device/" DEVICE_CODE "/data";
+String topic_subscribe_config =
+    "aquaviska/device/" + String(DEVICE_CODE) + "/config";
+
+// ==========================================
+// SENSOR CALIBRATION
+// ==========================================
+const float R1 = 10.0;
+const float R2 = 20.0;
+const float DIVIDER_MULT = (R1 + R2) / R2;
+
+float voltagePH4 = 2.80;
+float voltagePH6 = 1.50;
+float turbVoltOffset = 0.0;
+float kValueTDS = 1.0;
+float tempOffset = 0.0;
+
+float doSatVoltage = 1.60;
+float doVoltOffset = 0.0;
+
+// ==========================================
+// GLOBAL VARIABLES
+// ==========================================
+unsigned long relayTimer = 0;
+bool isTdsOn = false;
+
+unsigned long lcdTimer = 0;
+int lcdSlide = 0;
+
+float valTemp = 25.0;
+float valPh = 0.0;
+float valTurb = 0.0;
+float valTds = 0.0;
+float valDo = 0.0;
+
+float rawPhVoltage = 0.0;
+float rawTurbVoltage = 0.0;
+float rawTdsVoltage = 0.0;
+float rawDoVoltage = 0.0;
+
+double lat = 0.0;
+double lng = 0.0;
+bool gpsLocationValid = false;
+
+// Buffer sampel kalimat NMEA mentah untuk diagnostik baud rate
+String lastNmeaSample = "";
+String currentNmeaLine = "";
+
+String timeStr = "0000-00-00 00:00:00";
+uint32_t unixTime = 0;
+uint32_t baseUnixTime = 0;
+unsigned long baseSyncMillis = 0;
+bool isRtcAvailable = false;
+bool isRtcSynced = false;
+bool isSdAvailable = false;
+
+// Karakter kustom untuk progress bar LCD
+byte barFilled[8] = {
+  0b11111,
+  0b11111,
+  0b11111,
+  0b11111,
+  0b11111,
+  0b11111,
+  0b11111,
+  0b11111
+};
+
+byte barEmpty[8] = {
+  0b11111,
+  0b00000,
+  0b00000,
+  0b00000,
+  0b00000,
+  0b00000,
+  0b00000,
+  0b11111
+};
+
+// ==========================================
+// STARTUP ANIMATION & BOOT PROGRESS UI
+// ==========================================
+void playStartupSplash() {
+  lcd.createChar(0, barFilled);
+  lcd.createChar(1, barEmpty);
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("====================");
+  lcd.setCursor(0, 3);
+  lcd.print("====================");
+
+  const char brand[] = "AQUAVISKA";
+  const int startCol = 5;
+  for (int i = 0; i < 9; i++) {
+    lcd.setCursor(startCol + i, 1);
+    lcd.write(byte(0));
+    delay(70);
+    lcd.setCursor(startCol + i, 1);
+    lcd.print(brand[i]);
+    delay(80);
+  }
+
+  delay(200);
+
+  const char subtitle[] = "Industrial WQ Node";
+  const int subCol = 1;
+  for (int i = 0; i < 18; i++) {
+    lcd.setCursor(subCol + i, 2);
+    lcd.print(subtitle[i]);
+    delay(35);
+  }
+
+  delay(700);
+  lcd.clear();
+
+  lcd.setCursor(0, 0);
+  lcd.print("===  AQUAVISKA  ====");
+}
+
+void updateBootScreen(const char* statusText, const char* hwSummary, int percent) {
+  if (percent < 0) percent = 0;
+  if (percent > 100) percent = 100;
+
+  char line1[21];
+  snprintf(line1, sizeof(line1), "%-20.20s", statusText);
+  lcd.setCursor(0, 1);
+  lcd.print(line1);
+
+  char line2[21];
+  snprintf(line2, sizeof(line2), "%-20.20s", hwSummary);
+  lcd.setCursor(0, 2);
+  lcd.print(line2);
+
+  int filledBlocks = (percent * 15) / 100;
+  lcd.setCursor(0, 3);
+  for (int i = 0; i < 15; i++) {
+    if (i < filledBlocks) {
+      lcd.write(byte(0));
+    } else {
+      lcd.write(byte(1));
+    }
+  }
+
+  char pctText[6];
+  snprintf(pctText, sizeof(pctText), " %3d%%", percent);
+  lcd.print(pctText);
+}
+
+// ==========================================
+// TIME & SYNC UTILITIES (GPS, NTP, HTTP)
+// ==========================================
+void applyUtcTime(uint16_t year, uint8_t month, uint8_t day,
+                  uint8_t hour, uint8_t minute, uint8_t second,
+                  const char* sourceLabel) {
+  DateTime utcTime(year, month, day, hour, minute, second);
+  if (isRtcAvailable) {
+    rtc.adjust(utcTime);
+  }
+  baseUnixTime = utcTime.unixtime();
+  baseSyncMillis = millis();
+  isRtcSynced = true;
+
+  Serial.printf("[%s] Waktu tersinkron (UTC): %04d-%02d-%02d %02d:%02d:%02d | Unix: %lu\n",
+                sourceLabel, year, month, day, hour, minute, second, (unsigned long)baseUnixTime);
+}
+
+bool syncTimeViaHttp() {
+  Serial.println("[HTTP-TIME] Mencoba sinkronisasi waktu via HTTP...");
+  TinyGsmClient httpClient(modem);
+  if (!httpClient.connect("google.com", 80)) {
+    Serial.println("[HTTP-TIME] Gagal terhubung ke server HTTP.");
+    return false;
+  }
+
+  httpClient.print("HEAD / HTTP/1.1\r\nHost: google.com\r\nConnection: close\r\n\r\n");
+  unsigned long timeout = millis();
+  while (httpClient.connected() && millis() - timeout < 8000L) {
+    if (httpClient.available()) {
+      String line = httpClient.readStringUntil('\n');
+      line.trim();
+      if (line.startsWith("Date:")) {
+        int commaIdx = line.indexOf(',');
+        if (commaIdx != -1 && line.length() >= commaIdx + 22) {
+          String datePart = line.substring(commaIdx + 2);
+          int day = datePart.substring(0, 2).toInt();
+          String monthStr = datePart.substring(3, 6);
+          int year = datePart.substring(7, 11).toInt();
+          int hour = datePart.substring(12, 14).toInt();
+          int minute = datePart.substring(15, 17).toInt();
+          int second = datePart.substring(18, 20).toInt();
+
+          int month = 0;
+          const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+          for (int i = 0; i < 12; i++) {
+            if (monthStr.equalsIgnoreCase(months[i])) {
+              month = i + 1;
+              break;
+            }
+          }
+
+          if (year >= 2024 && month >= 1 && day >= 1) {
+            httpClient.stop();
+            applyUtcTime(year, month, day, hour, minute, second, "HTTP-TIME");
+            return true;
+          }
+        }
+      }
+      if (line.length() == 0) {
+        break;
+      }
+    }
+  }
+
+  httpClient.stop();
+  return false;
+}
+
+bool syncTimeFromNetwork() {
+  if (!modem.isGprsConnected()) {
+    return false;
+  }
+
+  Serial.println("[NTP] Menyinkronkan waktu ke server NTP...");
+  modem.NTPServerSync("162.159.200.1", 0);
+
+  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  float timezone = 0.0;
+
+  if (modem.getNetworkTime(&year, &month, &day, &hour, &minute, &second, &timezone)) {
+    if (year >= 2024 && year < 2100) {
+      applyUtcTime(year, month, day, hour, minute, second, "NTP");
+      return true;
+    }
+  }
+
+  Serial.println("[NTP] NTP UDP gagal, beralih ke HTTP Time...");
+  return syncTimeViaHttp();
+}
+
+uint32_t getCurrentUnixTime() {
+  if (isRtcAvailable) {
+    DateTime now = rtc.now();
+    if (now.year() >= 2024 && now.year() < 2100) {
+      return now.unixtime();
+    }
+  }
+
+  if (baseUnixTime > 0) {
+    return baseUnixTime + ((millis() - baseSyncMillis) / 1000UL);
+  }
+
+  return 0;
+}
+
+// ==========================================
+// VOLTAGE & DO UTILITIES
+// ==========================================
+float getRawVoltage(int pin) {
+  long sum = 0;
+  for (int i = 0; i < 20; i++) {
+    sum += analogRead(pin);
+    delay(2);
+  }
+  return ((sum / 20.0) / 4095.0) * 3.3;
+}
+
+float getDividedVoltage(int pin) {
+  return getRawVoltage(pin) * DIVIDER_MULT;
+}
+
+float mapFloat(float value, float inMin, float inMax, float outMin,
+               float outMax) {
+  if (inMax == inMin) {
+    return outMin;
+  }
+  return (value - inMin) * (outMax - outMin) / (inMax - inMin) + outMin;
+}
+
+float getSaturationDO(float tempC) {
+  if (tempC < 0.0) tempC = 0.0;
+  if (tempC > 45.0) tempC = 45.0;
+  return 14.652 - (0.41022 * tempC) + (0.007991 * tempC * tempC) -
+         (0.000077774 * tempC * tempC * tempC);
+}
+
+// ==========================================
+// SENSOR READING
+// ==========================================
+void readAllSensors() {
+  ds18b20.requestTemperatures();
+  float temperature = ds18b20.getTempCByIndex(0);
+  if (temperature != DEVICE_DISCONNECTED_C && temperature > -55.0) {
+    valTemp = temperature + tempOffset;
+  }
+
+  rawPhVoltage = getDividedVoltage(PH_PIN);
+  if (voltagePH6 != voltagePH4) {
+    const float slope = (7.00 - 4.01) / (voltagePH6 - voltagePH4);
+    valPh = 7.00 - slope * (rawPhVoltage - voltagePH6);
+  }
+
+  rawTurbVoltage = getDividedVoltage(TURB_PIN) - turbVoltOffset;
+  float boundedTurbVoltage = rawTurbVoltage;
+  const float turbVoltageClear = 4.20;
+  const float turbVoltageDirty = 0.50;
+  if (boundedTurbVoltage > turbVoltageClear) {
+    boundedTurbVoltage = turbVoltageClear;
+  }
+  if (boundedTurbVoltage < turbVoltageDirty) {
+    boundedTurbVoltage = turbVoltageDirty;
+  }
+  valTurb = mapFloat(boundedTurbVoltage, turbVoltageClear, turbVoltageDirty,
+                     0.0, 3000.0);
+
+  rawTdsVoltage = getRawVoltage(TDS_PIN);
+  const float compensatedVoltage =
+      rawTdsVoltage / (1.0 + 0.02 * (valTemp - 25.0));
+  valTds = (133.42 * pow(compensatedVoltage, 3) -
+            255.86 * sq(compensatedVoltage) +
+            857.39 * compensatedVoltage) *
+           0.5 * kValueTDS;
+  if (valTds < 0.0) {
+    valTds = 0.0;
+  }
+
+  rawDoVoltage = getRawVoltage(DO_PIN) - doVoltOffset;
+  if (rawDoVoltage < 0.0) {
+    rawDoVoltage = 0.0;
+  }
+  if (doSatVoltage > 0.05) {
+    valDo = (rawDoVoltage / doSatVoltage) * getSaturationDO(valTemp);
+  } else {
+    valDo = 0.0;
+  }
+
+  unixTime = getCurrentUnixTime();
+
+  if (unixTime > 0) {
+    DateTime wibNow(unixTime + 25200UL);
+    char timeBuffer[20];
+    snprintf(timeBuffer, sizeof(timeBuffer), "%04d-%02d-%02d %02d:%02d:%02d",
+             wibNow.year(), wibNow.month(), wibNow.day(),
+             wibNow.hour(), wibNow.minute(), wibNow.second());
+    timeStr = String(timeBuffer);
+  }
+
+  Serial.print("[SENSOR] Suhu: ");
+  Serial.print(valTemp);
+  Serial.print(" | pH: ");
+  Serial.print(valPh);
+  Serial.print(" | Turbidity: ");
+  Serial.print(valTurb);
+  Serial.print(" | TDS: ");
+  Serial.print(valTds);
+  Serial.print(" | DO: ");
+  Serial.print(valDo);
+  Serial.print(" | Unix: ");
+  Serial.println(unixTime);
+}
+
+// ==========================================
+// OFFLINE DATA (MICROSD)
+// ==========================================
+void saveToSD(const String& jsonStr) {
+  if (!isSdAvailable) {
+    return;
+  }
+
+  File file = SD.open("/offline_data.txt", FILE_APPEND);
+  if (file) {
+    file.println(jsonStr);
+    file.close();
+    Serial.println("[SD] Data tersimpan offline.");
+  } else {
+    Serial.println("[SD] Gagal menulis ke MicroSD.");
+  }
+}
+
+void flushOfflineData() {
+  if (!isSdAvailable || !SD.exists("/offline_data.txt") || !mqtt.connected()) {
+    return;
+  }
+
+  File file = SD.open("/offline_data.txt", FILE_READ);
+  if (!file) {
+    Serial.println("[SD] Gagal membaca data offline.");
+    return;
+  }
+
+  bool allMessagesSent = true;
+  while (file.available()) {
+    String payload = file.readStringUntil('\n');
+    payload.trim();
+    if (payload.length() > 5 && !mqtt.publish(mqtt_topic, payload.c_str())) {
+      allMessagesSent = false;
+      break;
+    }
+    mqtt.loop();
+    delay(100);
+  }
+  file.close();
+
+  if (allMessagesSent) {
+    SD.remove("/offline_data.txt");
+    Serial.println("[MQTT] Data offline dikirim dan dihapus.");
+  } else {
+    Serial.println("[MQTT] Pengiriman data offline belum selesai.");
+  }
+}
+
+// ==========================================
+// MQTT CONFIG CALLBACK
+// ==========================================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  if (String(topic) != topic_subscribe_config) {
+    return;
+  }
+
+  StaticJsonDocument<768> doc;
+  const DeserializationError error = deserializeJson(doc, payload, length);
+  if (error) {
+    Serial.print("[MQTT] Gagal parse JSON config: ");
+    Serial.println(error.c_str());
+    return;
+  }
+
+  const char* configType = doc["type"] | "";
+  if (strcmp(configType, "calibration") != 0) {
+    Serial.print("[MQTT] Config diabaikan, bukan kalibrasi: ");
+    Serial.println(configType);
+    return;
+  }
+
+  JsonObject data = doc["data"].as<JsonObject>();
+  if (data.isNull()) {
+    Serial.println("[MQTT] Field data tidak ditemukan.");
+    return;
+  }
+
+  if (data["voltagePH4"].is<float>()) {
+    voltagePH4 = data["voltagePH4"].as<float>();
+  }
+  if (data["voltagePH6"].is<float>()) {
+    voltagePH6 = data["voltagePH6"].as<float>();
+  }
+  if (data["turbVoltOffset"].is<float>()) {
+    turbVoltOffset = data["turbVoltOffset"].as<float>();
+  }
+  if (data["kValueTDS"].is<float>()) {
+    kValueTDS = data["kValueTDS"].as<float>();
+  }
+  if (data["tempOffset"].is<float>()) {
+    tempOffset = data["tempOffset"].as<float>();
+  }
+  if (data["doSatVoltage"].is<float>()) {
+    doSatVoltage = data["doSatVoltage"].as<float>();
+  }
+  if (data["doVoltOffset"].is<float>()) {
+    doVoltOffset = data["doVoltOffset"].as<float>();
+  }
+
+  Serial.println("[MQTT] Kalibrasi INDUSTRI diperbarui:");
+  Serial.print("  - voltagePH4: "); Serial.println(voltagePH4);
+  Serial.print("  - voltagePH6: "); Serial.println(voltagePH6);
+  Serial.print("  - turbVoltOffset: "); Serial.println(turbVoltOffset);
+  Serial.print("  - kValueTDS: "); Serial.println(kValueTDS);
+  Serial.print("  - tempOffset: "); Serial.println(tempOffset);
+  Serial.print("  - doSatVoltage: "); Serial.println(doSatVoltage);
+  Serial.print("  - doVoltOffset: "); Serial.println(doVoltOffset);
+}
+
+bool reconnectMQTT() {
+  Serial.print("[MQTT] Mencoba koneksi...");
+  String clientId = "ESP32Client-" + String(DEVICE_CODE) + "-";
+  clientId += String(random(0xffff), HEX);
+
+  if (mqtt.connect(clientId.c_str(), mqtt_user, mqtt_password)) {
+    Serial.println(" Terhubung!");
+    if (!mqtt.subscribe(topic_subscribe_config.c_str())) {
+      Serial.println("[MQTT] Gagal subscribe topic config.");
+      return false;
+    }
+    Serial.println("[MQTT] Subscribe config berhasil.");
+    return true;
+  }
+
+  Serial.print(" Gagal, rc=");
+  Serial.println(mqtt.state());
+  return false;
+}
+
+// ==========================================
+// SENSOR DATA PUBLISH
+// ==========================================
+void processAndSendData() {
+  StaticJsonDocument<512> doc;
+  doc["deviceCode"] = DEVICE_CODE;
+  doc["timestamp"] = unixTime;
+  doc["temperature"] = valTemp;
+  doc["ph"] = valPh;
+  doc["turbidity"] = valTurb;
+  doc["tds"] = valTds;
+  doc["do"] = valDo;
+
+  JsonObject rawVoltage = doc.createNestedObject("raw_voltage");
+  rawVoltage["pH"] = rawPhVoltage;
+  rawVoltage["turbidity"] = rawTurbVoltage;
+  rawVoltage["tds"] = rawTdsVoltage;
+  rawVoltage["do"] = rawDoVoltage;
+
+  if (gpsLocationValid) {
+    doc["latitude"] = lat;
+    doc["longitude"] = lng;
+  }
+
+  String payload;
+  serializeJson(doc, payload);
+
+  if (mqtt.connected()) {
+    if (mqtt.publish(mqtt_topic, payload.c_str())) {
+      Serial.println("[MQTT] Terkirim: " + payload);
+      flushOfflineData();
+    } else {
+      Serial.println("[MQTT] Gagal kirim. Menyimpan ke SD...");
+      saveToSD(payload);
+    }
+  } else {
+    Serial.println("[KONEKSI] MQTT terputus. Menyimpan ke SD...");
+    saveToSD(payload);
+  }
+}
+
+// ==========================================
+// LCD CAROUSEL (DENGAN TELEMETRI DEBUG GPS)
+// ==========================================
+void updateLCD() {
+  if (millis() - lcdTimer < 3000) {
+    return;
+  }
+
+  lcdTimer = millis();
+  lcdSlide = (lcdSlide + 1) % 3;
+  lcd.clear();
+
+  if (lcdSlide == 0) {
+    lcd.setCursor(0, 0);
+    lcd.print("--- DATA SENSOR ----");
+    lcd.setCursor(0, 1);
+    lcd.print("pH:" + String(valPh, 2) + " DO:" + String(valDo, 1) + "mg/L");
+    lcd.setCursor(0, 2);
+    lcd.print("TDS : " + String(valTds, 0) + " ppm");
+    lcd.setCursor(0, 3);
+    lcd.print("Turb: " + String(valTurb, 0) + " NTU");
+  } else if (lcdSlide == 1) {
+    lcd.setCursor(0, 0);
+    lcd.print("--- LOKASI & WAKTU -");
+    lcd.setCursor(0, 1);
+    lcd.print("Jam: " + timeStr.substring(11) + " WIB");
+
+    if (gpsLocationValid) {
+      lcd.setCursor(0, 2);
+      lcd.print("Lat: " + String(lat, 5));
+      lcd.setCursor(0, 3);
+      lcd.print("Lng: " + String(lng, 5));
+    } else {
+      // Tampilkan jumlah satelit & karakter NMEA yang diterima saat menunggu GPS
+      char gpsLine2[21];
+      char gpsLine3[21];
+      snprintf(gpsLine2, sizeof(gpsLine2), "GPS: Wait (Sat:%lu)", gps.satellites.value());
+      snprintf(gpsLine3, sizeof(gpsLine3), "Rx:%luB Fail:%lu", gps.charsProcessed(), gps.failedChecksum());
+      lcd.setCursor(0, 2);
+      lcd.print(gpsLine2);
+      lcd.setCursor(0, 3);
+      lcd.print(gpsLine3);
+    }
+  } else {
+    lcd.setCursor(0, 0);
+    lcd.print("--- STATUS SYSTEM --");
+    lcd.setCursor(0, 1);
+    lcd.print("Suhu: " + String(valTemp, 1) + " C");
+    lcd.setCursor(0, 2);
+    lcd.print("NET:" + String(modem.isGprsConnected() ? "OK" : "NO") +
+              " TIME:" + String(isRtcSynced ? "OK" : "WAIT"));
+    lcd.setCursor(0, 3);
+    lcd.print("MQTT:" + String(mqtt.connected() ? "OK" : "OFF") +
+              " GPS:" + String(gpsLocationValid ? "FIX" : "NO"));
+  }
+}
+
+// ==========================================
+// SETUP (STAGED STARTUP)
+// ==========================================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+
+  // --- TAHAP 1: I2C (LCD & RTC) ---
+  Wire.begin(21, 22);
+  delay(300);
+  lcd.init();
+  lcd.backlight();
+
+  playStartupSplash();
+
+  char hwStatus[21] = "ID: " DEVICE_CODE " | INDSTR";
+  updateBootScreen("1. Start LCD & RTC..", hwStatus, 15);
+  delay(1000);
+
+  for (int i = 0; i < 3; i++) {
+    if (rtc.begin()) {
+      isRtcAvailable = true;
+      break;
+    }
+    delay(150);
+  }
+
+  if (isRtcAvailable) {
+    if (rtc.isrunning()) {
+      DateTime rtcNow = rtc.now();
+      if (rtcNow.year() >= 2024 && rtcNow.year() < 2100) {
+        baseUnixTime = rtcNow.unixtime();
+        baseSyncMillis = millis();
+        isRtcSynced = true;
+      }
+    }
+  } else {
+    Serial.println("[RTC] DS1307 tidak terdeteksi, menggunakan cadangan GPS/NTP/HTTP.");
+  }
+
+  ds18b20.begin();
+  ds18b20.setWaitForConversion(false);
+  delay(800);
+
+  // --- TAHAP 2: SPI (SD CARD) ---
+  snprintf(hwStatus, sizeof(hwStatus), "RTC:%s | SD:Cek...", isRtcAvailable ? "OK" : "SYNC");
+  updateBootScreen("2. Start SD Card....", hwStatus, 35);
+
+  pinMode(SD_CS_PIN, OUTPUT);
+  digitalWrite(SD_CS_PIN, HIGH);
+  delay(300);
+
+  SPI.begin(18, 19, 23, SD_CS_PIN);
+  for (int i = 0; i < 3; i++) {
+    if (SD.begin(SD_CS_PIN, SPI, 4000000)) {
+      isSdAvailable = true;
+      break;
+    }
+    delay(150);
+  }
+
+  if (!isSdAvailable) {
+    Serial.println("[SD] MicroSD tidak terdeteksi, penyimpanan offline dinonaktifkan.");
+  }
+
+  snprintf(hwStatus, sizeof(hwStatus), "RTC:%s | SD:%s",
+           isRtcAvailable ? "OK" : "SYNC",
+           isSdAvailable ? "OK" : "NO");
+  updateBootScreen("2. SD Card Selesai..", hwStatus, 45);
+  delay(1000);
+
+  // --- TAHAP 3: GPS ---
+  updateBootScreen("3. Start Modul GPS..", hwStatus, 60);
+  SerialGPS.setRxBufferSize(1024);
+  SerialGPS.begin(GPS_BAUD, SERIAL_8N1, GPS_RX, GPS_TX);
+  Serial.printf("[GPS] SerialGPS dimulai pada RX=%d, TX=%d, Baud=%d\n", GPS_RX, GPS_TX, GPS_BAUD);
+  delay(1000);
+
+  // --- TAHAP 4: SIM800L (PALING BERAT) ---
+  updateBootScreen("4. Start SIM800.....", hwStatus, 70);
+  SerialSIM.begin(9600, SERIAL_8N1, SIM_RX, SIM_TX);
+  delay(3000);
+
+  updateBootScreen("Init Modem SIM800...", hwStatus, 78);
+  if (modem.init()) {
+    modem.sendAT("+CLTS=1");
+    modem.waitResponse();
+
+    updateBootScreen("Wait Network........", hwStatus, 85);
+    if (modem.waitForNetwork(60000L)) {
+      updateBootScreen("Connect Data GPRS...", hwStatus, 92);
+      if (modem.gprsConnect(apn, "", "")) {
+        Serial.println("[MODEM] Koneksi data seluler terhubung!");
+        updateBootScreen("Sinkronisasi Waktu..", hwStatus, 96);
+        syncTimeFromNetwork();
+      } else {
+        Serial.println("[MODEM] Gagal menyambungkan data seluler.");
+      }
+    } else {
+      Serial.println("[MODEM] Timeout menunggu sinyal operator.");
+    }
+  } else {
+    updateBootScreen("Modem No Resp.......", hwStatus, 85);
+    Serial.println("[MODEM] Gagal inisialisasi modem SIM800.");
+  }
+
+  mqtt.setServer(mqtt_server, mqtt_port);
+  mqtt.setBufferSize(1024);
+  mqtt.setSocketTimeout(8);  // Dipercepat agar tidak menahan pembacaan GPS terlalu lama
+  mqtt.setKeepAlive(60);
+  mqtt.setCallback(mqttCallback);
+
+  updateBootScreen("Sistem Siap!", hwStatus, 100);
+  delay(600);
+
+  relayTimer = millis();
+  lcdTimer = millis();
+  lcdSlide = -1;
+}
+
+// ==========================================
+// FUNGSI BANTUAN UNTUK BACA & DEBUG GPS
+// ==========================================
+void smartDelayGPS(unsigned long ms) {
+  unsigned long start = millis();
+  do {
+    while (SerialGPS.available() > 0) {
+      char c = SerialGPS.read();
+      gps.encode(c);
+
+      // Simpan 1 baris NMEA terakhir untuk pengecekan format/baud rate
+      if (c == '\n') {
+        currentNmeaLine.trim();
+        if (currentNmeaLine.length() > 5) {
+          lastNmeaSample = currentNmeaLine;
+        }
+        currentNmeaLine = "";
+      } else if (c != '\r' && currentNmeaLine.length() < 80) {
+        currentNmeaLine += c;
+      }
+    }
+  } while (millis() - start < ms);
+}
+
+void printGpsDebug() {
+  if (millis() - lastGpsDebugPrint < 2000) {
+    return;
+  }
+  lastGpsDebugPrint = millis();
+
+  Serial.printf("[GPS-DEBUG] Chars: %lu | FixSent: %lu | FailCsum: %lu | Sat: %lu | Valid: %s | Age: %lu ms",
+                gps.charsProcessed(),
+                gps.sentencesWithFix(),
+                gps.failedChecksum(),
+                gps.satellites.value(),
+                gps.location.isValid() ? "YA" : "TIDAK",
+                gps.location.age());
+
+  if (gps.location.isValid()) {
+    Serial.printf(" | Lat: %.6f, Lng: %.6f", gps.location.lat(), gps.location.lng());
+  }
+  Serial.println();
+
+  if (lastNmeaSample.length() > 0) {
+    Serial.println("[GPS-NMEA ] " + lastNmeaSample);
+  } else {
+    Serial.println("[GPS-NMEA ] (Belum ada byte masuk dari SerialGPS)");
+  }
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+void loop() {
+  // Baca data NMEA dari modul GPS selama 50 ms
+  smartDelayGPS(50);
+  printGpsDebug();
+
+  gpsLocationValid = gps.location.isValid() && gps.location.age() < 15000;
+  if (gpsLocationValid) {
+    lat = gps.location.lat();
+    lng = gps.location.lng();
+  }
+
+  // Prioritas 1 Sinkronisasi Waktu: Dari satelit GPS (UTC)
+  if (!isRtcSynced && gps.date.isValid() && gps.time.isValid() &&
+      gps.date.year() >= 2024 && gps.date.age() < 5000) {
+    applyUtcTime(gps.date.year(), gps.date.month(), gps.date.day(),
+                 gps.time.hour(), gps.time.minute(), gps.time.second(), "GPS");
+  }
+
+  // Manajemen koneksi internet seluler (SIM800), cadangan NTP/HTTP Time, & MQTT
+  if (!modem.isGprsConnected()) {
+    const unsigned long now = millis();
+    if (now - lastGprsReconnectAttempt > 10000) {
+      lastGprsReconnectAttempt = now;
+      Serial.println("[MODEM] Koneksi data terputus, mencoba menyambung ulang...");
+      if (modem.isNetworkConnected() || modem.waitForNetwork(5000L)) {
+        if (modem.gprsConnect(apn, "", "")) {
+          Serial.println("[MODEM] Koneksi data berhasil tersambung kembali!");
+          lastGprsReconnectAttempt = 0;
+        }
+      }
+    }
+  } else {
+    // Prioritas 2 Sinkronisasi Waktu: NTP/HTTP jika GPS belum lock satelit
+    if (!isRtcSynced && (millis() - lastTimeSyncAttempt > 15000)) {
+      lastTimeSyncAttempt = millis();
+      syncTimeFromNetwork();
+    }
+
+    if (!mqtt.connected()) {
+      const unsigned long now = millis();
+      if (now - lastMqttReconnectAttempt > 5000) {
+        lastMqttReconnectAttempt = now;
+        if (reconnectMQTT()) {
+          lastMqttReconnectAttempt = 0;
+        }
+      }
+    } else {
+      mqtt.loop();
+    }
+  }
+
+  // Siklus pembacaan sensor & pengiriman data setiap 10 detik (9s off + 1s relay TDS on)
+  if (!isTdsOn && millis() - relayTimer >= 9000) {
+    digitalWrite(RELAY_PIN, HIGH);
+    isTdsOn = true;
+    relayTimer = millis();
+  } else if (isTdsOn && millis() - relayTimer >= 1000) {
+    readAllSensors();
+    processAndSendData();
+    digitalWrite(RELAY_PIN, LOW);
+    isTdsOn = false;
+    relayTimer = millis();
+  }
+
+  updateLCD();
+}
